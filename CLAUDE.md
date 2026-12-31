@@ -224,6 +224,13 @@ Not compile time: a clean `cargo build && cargo test` is 31 s on dev
 waiting for fastetcd for ever (now 30 s) and `cargo test` crashing without
 `OPENSSL_CONF` (now set by `.cargo/config.toml`).
 
+## Done (2026-12-29): #91 stale RPC-auth claim in live-infrastructure.md
+
+"#20 next step" rewritten to the built state (Schannel binds #20, AES
+SamrSetInformationUser2 #53), citing @RUN@.
+The nightly claim sweep wants a run id (`sc-build-<id>`) in the paragraph
+of any "supports ..." line.
+
 ## Done (2026-11-26): #43 bootstrap ldap/ + host/ service principals
 
 `IRON_BOOTSTRAP_SERVICE_HOSTS` -> `ldap/<h>`, `host/<h>` (random keys,

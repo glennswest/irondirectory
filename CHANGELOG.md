@@ -5,6 +5,12 @@ cross-project convention; the project uses [Semantic Versioning](https://semver.
 
 ## [Unreleased]
 
+### 2026-12-29
+- **docs:** `docs/live-infrastructure.md` still said `crates/rpc` takes only
+  unauthenticated RPC binds and has no `SamrSetInformationUser2` (#91). The
+  "#20 next step" section now states what #20 and #53 built and names the
+  run that checked it; its finished to-do list is gone.
+
 ### 2026-11-26
 - **feat:** iron-bootstrap creates `ldap/<host>` and `host/<host>` service
   principals (#43). A domain it made had none, so a GSSAPI LDAP bind

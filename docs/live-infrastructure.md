@@ -1176,7 +1176,8 @@ are live from day one. Exhaustive proving suites are deferred (see Testing).
       bind's session key to decrypt wire-encrypted password material --
       a distinct, large protocol surface explicitly out of scope; new
       `iron-rpc-ctl set-computer-secret` stands in for it during
-      testing. NETLOGON's handshake structurally requires a computer
+      testing. (As of #19. Named pipes and an AES `SamrSetInformationUser2`
+      came with #53, Schannel binds with #20: see "#20 next step" below.) NETLOGON's handshake structurally requires a computer
       account's NTOWF (`NT hash = MD4(UTF-16LE(password))`) even in the
       modern AES-negotiated variant -- confirmed as a real, unavoidable
       MS-NRPC requirement (not a design choice this project could route
@@ -1297,76 +1298,40 @@ neither bug is fixed in this pass -- filed as #24 for the underlying
 - [x] SAMR/LSARPC/NETLOGON over DCE-RPC (the join handshake) (#19, CLOSED — see Live infrastructure below); SYSVOL via rocketsmbd is a separate, not-yet-filed cross-project follow-up
 - [x] Native Rust domain-join + login simulation harness for scale testing (#23, CLOSED — see Live infrastructure below); found real RPC/store concurrency bugs at scale, filed as #24
 - [ ] Windows `Add-Computer` join + login; macOS `dsconfigad` bind (macOS:
-      kpasswd/464 done 2026-10-06; a real dsconfigad run and the Windows
-      scope wait on the owner) -- see
-      "#20 next step" and "#20 live test environment" below for exactly
-      where this is paused and how to resume it.
+      kpasswd/464 done 2026-10-06). The server side is built; the real
+      client runs wait on a Windows VM (stormcentral#465) and a stack the
+      Mac can reach (#25) -- see "#20 next step" and "#20 live test
+      environment" below.
 - [x] `iron-rpc`/`iron-store` concurrency failures found via #23 scale testing (#24, CLOSED): stale follower reads on fastetcd < 1.0.0, see "Done (2026-10-06)" above
 
 ### #20 next step: Netlogon Secure Channel RPC auth (not NTLMSSP)
 
-Researched immediately after the v0.23.0 commit; since built (Netlogon
-Schannel + `NetrServerPasswordSet2`, `test/netlogon-schannel-e2e.sh`, #20).
-The macOS side is live-tested and mostly protocol-correct now (see
-Version section above); the confirmed remaining blocker is entirely on
-the **Windows** side: `crates/rpc` only supports unauthenticated RPC
-binds (`pdu.rs`'s module doc says so explicitly), and `SamrSetInformationUser2`
-(the SAMR call that would set a computer account's password) needs an
-authenticated bind's session key to decrypt wire-encrypted password
-material -- it isn't even stubbed in (no `OPNUM_SET_INFORMATION_USER2`
-constant, no dispatch arm; compare `OPNUM_QUERY_INFORMATION_USER2 = 47`
-in `crates/rpc/src/samr.rs`).
+Built (#20, 2026-11-10; #53, 2026-11-24). `crates/rpc` takes a Netlogon
+secure channel bind (`auth_type` 68, `PKT_INTEGRITY` or `PKT_PRIVACY`,
+`schannel.rs`), and `NetrServerPasswordSet2` sets a computer's password
+only over one. `SamrSetInformationUser2` (level 31, AES) sets an account's
+password over an SMB named pipe, for a Domain Admin, keyed from the SMB
+session key. Verified by `test/netlogon-schannel-e2e.sh` (impacket) and
+`test/rpc-pipe-e2e.sh` (Samba's `rpcclient` through rocketsmbd), both in
+@RUN@. The
+secure-channel handshake calls themselves run on an unauthenticated bind by
+design. SAMR's account creation over plain TCP does too, and that is a hole
+(#76). No Windows client has run against
+any of this yet (stormcentral#465).
 
-**Decision: implement Netlogon Secure Channel (Schannel, `auth_type`
-68) RPC auth, not NTLMSSP (`auth_type` 10), and target
-`NetrServerPasswordSet2` over that channel instead of
-`SamrSetInformationUser2`.** This is what real Windows `Add-Computer`/
-`netdom` actually uses to set the initial machine password. Reasons:
-- It reuses primitives `crates/rpc/src/netlogon.rs` already implements
-  and has tests for: `compute_session_key_aes` (HMAC-SHA256) and
-  `compute_credential` (AES-128-CFB8) -- both ordinary FIPS-approved
-  `iron_crypto` calls already validated in this crate.
-- Real NTLMSSP (NTLMv2 response) needs HMAC-MD5, and real SAMR
-  password-buffer encryption for `SamrSetInformationUser2` needs RC4 --
-  both forbidden outright by this project's D4 FIPS policy
-  (`iron_crypto` only exposes AES + SHA2-family digest/HMAC; `md4.rs`
-  is a single narrowly-scoped exception for NTOWF only). Schannel's
-  `NetrServerPasswordSet2` path needs neither: `NL_AUTH_SIGNATURE`
-  (MS-NRPC 2.2.1.3.1, the PDU-level signature/seal token) and the
-  `NL_TRUST_PASSWORD` buffer are both AES-128-CFB8-keyed when
-  `NETLOGON_NEG_SUPPORTS_AES` is negotiated, which this implementation
-  already does.
+**Decision: Netlogon Secure Channel (Schannel, `auth_type` 68) RPC auth,
+not NTLMSSP (`auth_type` 10).** Reasons:
+- It reuses what `crates/rpc/src/netlogon.rs` already had:
+  `compute_session_key_aes` (HMAC-SHA256) and `compute_credential`
+  (AES-128-CFB8), both FIPS-approved `iron_crypto` calls.
+- NTLMSSP (the NTLMv2 response) needs HMAC-MD5, and the older SAMR password
+  levels (23-26) need RC4; D4 forbids both. The Schannel signature
+  (`NL_AUTH_SHA2_SIGNATURE`) and the `NL_TRUST_PASSWORD` buffer are
+  AES-128-CFB8-keyed once AES is negotiated.
 
-Concrete gap found: `netlogon::Session` (in `netlogon.rs`) computes
-`session_key` inside `server_authenticate3` but never stores it on the
-`Session` struct (only `challenges` is kept) -- so it can't be reused
-by a later PDU on the same connection. The client side already
-anticipated this (`crates/simulate/src/netlogon_client.rs` returns its
-derived session key explicitly "for any further (out of scope here)
-authenticated NETLOGON calls").
-
-Remaining implementation work, in order:
-1. Add `session_key: Option<[u8; 16]>` to `netlogon::Session`; set it
-   at the end of `server_authenticate3`; thread it through
-   `server.rs`'s connection loop alongside `netlogon_session` so later
-   PDUs on the same connection can reach it.
-2. Generalize `pdu.rs`'s framing to carry an optional `sec_trailer`
-   (MS-RPCE 2.2.2.11: 8 bytes -- `auth_type`/`auth_level`/
-   `auth_pad_length`/`auth_reserved`(0)/`auth_context_id` -- immediately
-   after 4-byte-padded stub data, immediately before `auth_value`).
-   `parse_header` currently never reads the header's `auth_len` field
-   (bytes 10-11) at all; `write_common_header` hardcodes it to 0.
-3. Implement `NL_AUTH_SIGNATURE` build/verify (signing at auth_level 5
-   PACKET_INTEGRITY, sealing at auth_level 6 PACKET_PRIVACY) using the
-   session key and the same `hmac_sha256`/`aes128_cfb8_encrypt` calls
-   `netlogon.rs` already uses.
-4. Implement `NetrServerPasswordSet2` (new opnum in `netlogon.rs`):
-   decrypt/verify the `NL_TRUST_PASSWORD` buffer under the session key,
-   then call `principal::set_password` the same way `iron-kdc-ctl
-   set-password` does today.
-5. Leave `SamrSetInformationUser2`/NTLMSSP entirely alone -- only worth
-   picking up as a separate future issue if human-admin (non-machine-
-   account) authenticated SAMR operations are later required.
+This plan first left `SamrSetInformationUser2` out, taking RC4 to be its
+only form. Its level 31 is AES (MS-SAMR 3.2.2.4), so #53 built that one;
+the RC4 levels answer `STATUS_INVALID_INFO_CLASS`.
 
 ### #20 live test environment (as of v0.23.0, 2026-07-15/16)
 
